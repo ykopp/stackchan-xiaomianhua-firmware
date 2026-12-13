@@ -1,0 +1,343 @@
+--- a/main/hal/hal_servo.cpp
++++ b/main/hal/hal_servo.cpp
+@@ -10,11 +10,28 @@
+ #include <mooncake_log.h>
+ #include <settings.h>
+ #include <esp_timer.h>
++#include <esp_random.h>
++#include <esp_mac.h>
++#include <esp_app_desc.h>
++#include <esp_ota_ops.h>
++#include <esp_partition.h>
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#include <freertos/semphr.h>
++#include <fmt/format.h>
++#include <atomic>
++#include "dance_step.h"
+ 
+ using namespace smooth_ui_toolkit;
+ using namespace stackchan::motion;
+ 
+ static SCSCL _scs_bus;
++static SemaphoreHandle_t _dance_bus_mutex = nullptr;
++struct DanceBusGuard {
++    DanceBusGuard() { configASSERT(_dance_bus_mutex); xSemaphoreTakeRecursive(_dance_bus_mutex, portMAX_DELAY); }
++    ~DanceBusGuard() { xSemaphoreGiveRecursive(_dance_bus_mutex); }
++};
++static std::atomic<bool> _dance_host_owned{false};
+ 
+ struct ServoConfig_t {
+     int id             = -1;
+@@ -35,6 +52,10 @@
+     {
+     }
+ 
++    int danceRawToAngle(int raw) const { return raw_pos_to_angle(raw); }
++    int danceZeroRaw() const { return _zero_pos; }
++    void danceFreeze(int angle) { stop_motion_at_angle(angle); }
++
+     void init() override
+     {
+         reset_runtime_limits();
+@@ -74,6 +95,8 @@
+ 
+     void set_angle_impl(int angle) override
+     {
++        DanceBusGuard bus_guard;
++        if (_dance_host_owned.load()) return; // AI host owns the bus
+         int mapped_angle = _zero_pos + angle * 16 / 5 / 10;  // 一步对应 0.3125度, 0.3125 = 5/16
+         mapped_angle     = uitk::clamp(mapped_angle, _runtime_raw_pos_limit.x, _runtime_raw_pos_limit.y);
+ 
+@@ -89,6 +112,7 @@
+ 
+     int getCurrentAngle() override
+     {
++        DanceBusGuard bus_guard;
+         int current_pos = _scs_bus.ReadPos(_config.id);
+         if (!is_raw_pos_valid(current_pos)) {
+             int fallback_angle = uitk::clamp(Servo::getCurrentAngle(), getAngleLimit().x, getAngleLimit().y);
+@@ -105,6 +129,7 @@
+ 
+     bool is_moving_impl() override
+     {
++        DanceBusGuard bus_guard;
+         int moving = _scs_bus.ReadMove(_config.id);
+         // mclog::tagInfo(_tag, "id: {} moving: {}", _id, moving);
+         return moving != 0;
+@@ -112,6 +137,7 @@
+ 
+     ServoFeedback feedback() override
+     {
++        DanceBusGuard bus_guard;
+         ServoFeedback snapshot;
+ 
+         const int current_pos = _scs_bus.ReadPos(_config.id);
+@@ -133,6 +159,8 @@
+ 
+     void setTorqueEnabled(bool enabled) override
+     {
++        DanceBusGuard bus_guard;
++        if (_dance_host_owned.load()) return;
+         Servo::setTorqueEnabled(enabled);
+         _scs_bus.EnableTorque(_config.id, enabled ? 1 : 0);
+         // mclog::tagInfo(_tag, "id: {} set torque: {}", _id, enabled);
+@@ -140,6 +168,7 @@
+ 
+     bool getTorqueEnabled() override
+     {
++        DanceBusGuard bus_guard;
+         int torque_enable = _scs_bus.ReadToqueEnable(_config.id);
+         // mclog::tagInfo(_tag, "id: {} torque enable: {}", _id, torque_enable);
+         return torque_enable > 0;
+@@ -147,6 +176,8 @@
+ 
+     void setCurrentAngleAsZero() override
+     {
++        DanceBusGuard bus_guard;
++        if (_dance_host_owned.load()) return;
+         int current_pos = _scs_bus.ReadPos(_config.id);
+         if (!is_raw_pos_valid(current_pos)) {
+             mclog::tagWarn(_tag, "id: {} ignore invalid zero calibration pos: {}, keep zero pos: {}", _config.id,
+@@ -165,6 +196,8 @@
+ 
+     void resetZeroCalibration() override
+     {
++        DanceBusGuard bus_guard;
++        if (_dance_host_owned.load()) return;
+         _zero_pos = _config.defaultZeroPos;
+         reset_runtime_limits();
+ 
+@@ -176,6 +209,8 @@
+ 
+     void rotate(int velocity) override
+     {
++        DanceBusGuard bus_guard;
++        if (_dance_host_owned.load()) return;
+         velocity = uitk::clamp(velocity, -1000, 1000);
+ 
+         if (!_config.enablePwmMode) {
+@@ -359,6 +394,8 @@
+ {
+     mclog::tagInfo("HAL-Servo", "init");
+ 
++    _dance_bus_mutex = xSemaphoreCreateRecursiveMutex();
++    configASSERT(_dance_bus_mutex);
+     _scs_bus.begin(UART_NUM_1, 1000000, 6, 7);
+ 
+     ServoConfig_t yaw_servo_config;
+@@ -383,6 +420,152 @@
+     auto pitch_servo = std::make_unique<ScsServo>(pitch_servo_config);
+     auto motion      = std::make_unique<Motion>(std::move(yaw_servo), std::move(pitch_servo));
+     motion->init();
+-
+     GetStackChan().attachMotion(std::move(motion));
++}
++
++// Dedicated host-controlled firmware. The ordinary Servo write paths above are
++// permanently disabled, so delayed animations and modifier restores cannot
++// issue hardware commands even after a dance step has completed.
++namespace {
++struct DanceAxis { int raw, angle, moving, torque, current, load, zero_raw; bool valid, stall_valid, stalled; uint32_t sampled; int lo, hi; };
++struct DanceState {
++    std::string boot, snapshot, op;
++    int generation = 1, snapshot_generation = 0, snap_yaw = -1, snap_pitch = -1;
++    uint32_t snapshot_ms = 0, deadline = 0;
++    int target = 0, other = 0, axis = 0, stable = 0, last_raw = -1;
++    uint32_t last_progress_ms = 0;
++    bool active = false, fault = false, monitor_ready = false;
++} ds;
++uint32_t now_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
++std::string token() { return fmt::format("{:08x}{:08x}{:08x}{:08x}", esp_random(), esp_random(), esp_random(), esp_random()); }
++void ensure_boot() { if (ds.boot.empty()) ds.boot = token(); }
++DanceAxis read_axis(int id) {
++    auto& m = GetStackChan().motion();
++    auto& servo = static_cast<ScsServo&>(id == 1 ? m.yawServo() : m.pitchServo());
++    // FeedBack validates the complete packet before its cache may be read.
++    const bool packet = _scs_bus.FeedBack(id) > 0;
++    int raw = packet ? _scs_bus.ReadPos(-1) : -1;
++    int moving = packet ? _scs_bus.ReadMove(-1) : -1;
++    int current_word = packet ? _scs_bus.readWord(id, SCSCL_PRESENT_CURRENT_L) : -1;
++    int load_word = packet ? _scs_bus.readWord(id, SCSCL_PRESENT_LOAD_L) : -1;
++    int torque = _scs_bus.readByte(id, SCSCL_TORQUE_ENABLE);
++    const bool telemetry = current_word >= 0 && load_word >= 0 && (load_word & ~0x7ff) == 0;
++    int current = telemetry ? ((current_word & 0x8000) ? -(current_word & 0x7fff) : current_word) : 0;
++    int load = telemetry ? ((load_word & 0x400) ? -(load_word & 0x3ff) : load_word) : 0;
++    auto lim = servo.getAngleLimit();
++    const bool valid = packet && raw >= 0 && raw <= 1000;
++    return {raw, valid ? servo.danceRawToAngle(raw) : 0, moving, torque, current, load, servo.danceZeroRaw(), valid, telemetry,
++        telemetry && (abs(current) >= 350 || abs(load) >= 650), now_ms(), lim.x, lim.y};
+ }
++bool good(const DanceAxis& a) { return a.valid && a.stall_valid && (a.moving == 0 || a.moving == 1) && (a.torque == 0 || a.torque == 1); }
++// Holding is a best effort command, not a claim that the mechanism stopped.
++bool hold_axis(int id, const DanceAxis& a) {
++    if (!a.valid) return false;
++    int lo = _scs_bus.readWord(id, SCSCL_MIN_ANGLE_LIMIT_L);
++    int hi = _scs_bus.readWord(id, SCSCL_MAX_ANGLE_LIMIT_L);
++    if (lo == 0 && hi == 0) { _scs_bus.WritePWM(id, 0); return false; }
++    if (lo < 0 || hi <= lo || a.raw < lo || a.raw > hi) return false;
++    return _scs_bus.WritePos(id, a.raw, 100, 0) == 1;
++}
++bool hold_both(const DanceAxis& y, const DanceAxis& p) {
++    bool a = hold_axis(1, y), b = hold_axis(2, p);
++    return a && b;
++}
++void fault(const DanceAxis& y, const DanceAxis& p) {
++    hold_both(y,p); ds.active = false; ds.fault = true; ds.snapshot.clear(); ++ds.generation;
++}
++std::string axis_json(const DanceAxis& a) {
++    return fmt::format(R"({{"valid":{},"source":"{}","raw":{},"deg_x10":{},"moving_valid":{},"moving":{},"torque_valid":{},"torque":{},"stalled":{},"stall_valid":{},"current":{},"load":{},"zero_raw":{},"sampled_ms":{},"limit_min_x10":{},"limit_max_x10":{}}})",
++        a.valid, a.valid ? "bus" : "invalid", a.raw, a.angle, a.moving == 0 || a.moving == 1, a.moving == 1,
++        a.torque == 0 || a.torque == 1, a.torque == 1, a.stalled, a.stall_valid, a.current, a.load, a.zero_raw, a.sampled, a.lo, a.hi);
++}
++std::string response(bool ok, const char* reason) {
++    return fmt::format(R"({{"accepted":{},"reason":"{}","boot_id":"{}","generation":{},"operation_id":"{}"}})", ok, reason, ds.boot, ds.generation, ds.op);
++}
++void monitor(void*) {
++    while (true) {
++        vTaskDelay(pdMS_TO_TICKS(100));
++        LvglLockGuard lock;
++        DanceBusGuard bus_guard;
++        if (!ds.active) continue;
++        DanceAxis y = read_axis(1), p = read_axis(2);
++        if (!good(y) || !good(p) || y.stalled || p.stalled || static_cast<int32_t>(now_ms() - ds.deadline) >= 0) { fault(y,p); continue; }
++        DanceAxis a = ds.axis == 1 ? y : p, b = ds.axis == 1 ? p : y;
++        if (a.torque != 1 || abs(b.raw - ds.other) > 2) { fault(y,p); continue; }
++        if (a.raw != ds.last_raw) { ds.last_raw = a.raw; ds.last_progress_ms = now_ms(); }
++        if (abs(a.raw - ds.target) > 2 && static_cast<uint32_t>(now_ms() - ds.last_progress_ms) > 700) { fault(y,p); continue; }
++        if (a.moving == 0 && b.moving == 0 && abs(a.raw - ds.target) <= 2) ++ds.stable; else ds.stable = 0;
++        if (ds.stable >= 3) { ds.active = false; ds.snapshot.clear(); ++ds.generation; }
++    }
++}
++}
++void dance_start_monitor() {
++    DanceBusGuard bus_guard;
++    _dance_host_owned.store(true);
++    DanceAxis y = read_axis(1), p = read_axis(2);
++    auto& m = GetStackChan().motion();
++    if (y.valid) static_cast<ScsServo&>(m.yawServo()).danceFreeze(y.angle);
++    if (p.valid) static_cast<ScsServo&>(m.pitchServo()).danceFreeze(p.angle);
++    bool held = hold_both(y,p);
++    if (!good(y) || !good(p) || y.stalled || p.stalled || !held) ds.fault = true;
++    ds.monitor_ready = xTaskCreate(monitor, "dance_monitor", 4096, nullptr, 4, nullptr) == pdPASS; if (!ds.monitor_ready) ds.fault = true; }
++std::string dance_status() {
++    DanceBusGuard bus_guard;
++    ensure_boot();
++    static const esp_partition_t* running = esp_ota_get_running_partition();
++    static bool digest_checked = false, digest_valid = false;
++    static std::string digest;
++    if (!digest_checked) {
++        uint8_t bytes[32] = {}; digest_valid = running && esp_partition_get_sha256(running, bytes) == ESP_OK;
++        if (digest_valid) for (auto b : bytes) digest += fmt::format("{:02x}", b);
++        digest_checked = true;
++    }
++    DanceAxis y = read_axis(1), p = read_axis(2);
++    ds.snapshot.clear();
++    if (ds.monitor_ready && !ds.active && !ds.fault && good(y) && good(p) && !y.stalled && !p.stalled && y.moving == 0 && p.moving == 0) {
++        ds.snapshot = token(); ds.snapshot_ms = now_ms(); ds.snapshot_generation = ds.generation;
++        ds.snap_yaw = y.raw; ds.snap_pitch = p.raw;
++    }
++    uint8_t mac[6] = {}; esp_read_mac(mac, ESP_MAC_WIFI_STA);
++    auto app = esp_app_get_description(); std::string hash;
++    for (auto byte : app->app_elf_sha256) hash += fmt::format("{:02x}", byte);
++    return fmt::format(R"({{"protocol":"dance-step-v1","device_id":"{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}","firmware_elf_sha256":"{}","running_slot":"{}","running_address":{},"partition_digest_valid":{},"partition_digest_sha256":"{}","boot_id":"{}","generation":{},"snapshot_id":"{}","snapshot_ms":{},"sample_id":"{}","sample_ms":{},"owner":"{}","operation_id":"{}","target_raw":{},"yaw":{},"pitch":{}}})",
++        mac[0],mac[1],mac[2],mac[3],mac[4],mac[5],hash,running ? running->label : "",running ? running->address : 0,digest_valid,digest,ds.boot,ds.generation,ds.snapshot,ds.snapshot_ms,
++        token(),now_ms(),ds.fault ? "fault" : ds.active ? "step" : "idle",ds.op,ds.target,axis_json(y),axis_json(p));
++}
++std::string dance_step(const std::string& boot, const std::string& snap, int generation, int yaw, int pitch, const std::string& axis, int delta) {
++    DanceBusGuard bus_guard;
++    ensure_boot();
++    const bool match = !snap.empty() && snap == ds.snapshot && boot == ds.boot && generation == ds.generation &&
++        generation == ds.snapshot_generation && yaw == ds.snap_yaw && pitch == ds.snap_pitch &&
++        static_cast<uint32_t>(now_ms() - ds.snapshot_ms) <= 500;
++    ds.snapshot.clear(); // A rejected attempt also consumes the snapshot.
++    if (!match || !ds.monitor_ready || ds.active || ds.fault) return response(false, "stale_or_busy");
++    if ((axis != "yaw" && axis != "pitch") || delta == 0 || abs(delta) > 30) return response(false, "invalid_step");
++    DanceAxis y = read_axis(1), p = read_axis(2);
++    if (!good(y) || !good(p) || y.stalled || p.stalled || y.raw != yaw || p.raw != pitch || y.moving || p.moving || static_cast<uint32_t>(now_ms() - ds.snapshot_ms) > 500) return response(false, "feedback_changed");
++    DanceAxis a = axis == "yaw" ? y : p;
++    int id = axis == "yaw" ? 1 : 2;
++    // The firmware does not switch modes: detect the PWM-mode signature.
++    int hwmin = _scs_bus.readWord(id, SCSCL_MIN_ANGLE_LIMIT_L), hwmax = _scs_bus.readWord(id, SCSCL_MAX_ANGLE_LIMIT_L);
++    int raw_delta = delta * 16 / 50;
++    int target = a.raw + raw_delta;
++    if (!raw_delta || a.angle + delta < a.lo || a.angle + delta > a.hi || hwmin < 0 || hwmax <= hwmin || target < hwmin || target > hwmax || target < 0 || target > 1000)
++        return response(false, "limit_or_mode");
++    // Position hold is set before enabling torque to avoid a jump from a stale goal.
++    if (_scs_bus.WritePos(id, a.raw, 250, 0) != 1 || _scs_bus.EnableTorque(id, 1) != 1 || _scs_bus.WritePos(id, target, 500, 0) != 1) {
++        fault(y,p); return response(false, "bus_write_failed");
++    }
++    ds.axis = id; ds.target = target; ds.other = id == 1 ? p.raw : y.raw; ds.stable = 0; ds.last_raw = a.raw; ds.last_progress_ms = now_ms();
++    ds.op = token(); ds.deadline = now_ms() + 3000; ds.active = true; ++ds.generation;
++    return response(true, "accepted");
++}
++std::string dance_stop() {
++    DanceBusGuard bus_guard;
++    ensure_boot(); ds.snapshot.clear();
++    DanceAxis y = read_axis(1), p = read_axis(2);
++    bool held = hold_both(y,p);
++    bool ok = held && good(y) && good(p) && !y.stalled && !p.stalled;
++    ds.active = false; ds.fault = !ok; ++ds.generation;
++    return response(ok, ok ? "hold_commanded_unverified" : "hold_failed_or_overload");
++}
+--- a/main/hal/hal_mcp.cpp
++++ b/main/hal/hal_mcp.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "hal.h"
++#include "dance_step.h"
+ #include <mooncake_log.h>
+ #include <mcp_server.h>
+ #include <stackchan/stackchan.h>
+@@ -22,6 +23,22 @@
+     // https://github.com/78/xiaozhi-esp32/blob/main/docs/mcp-usage.md
+     auto& mcp_server = McpServer::GetInstance();
+ 
++    mcp_server.AddTool("self.robot.dance_status", "Dance candidate: bus snapshot and one-use compare token.", std::vector<Property>{},
++        [](const PropertyList&) -> ReturnValue { LvglLockGuard lock; return dance_status(); });
++    mcp_server.AddTool("self.robot.dance_step", "One guarded step, maximum 3 degrees; do not retry.",
++        PropertyList({Property("boot_id", kPropertyTypeString), Property("snapshot_id", kPropertyTypeString),
++                      Property("generation", kPropertyTypeInteger), Property("expected_yaw_raw", kPropertyTypeInteger),
++                      Property("expected_pitch_raw", kPropertyTypeInteger), Property("axis", kPropertyTypeString),
++                      Property("delta_x10", kPropertyTypeInteger, -30, 30)}),
++        [](const PropertyList& p) -> ReturnValue {
++            LvglLockGuard lock;
++            return dance_step(p["boot_id"].value<std::string>(), p["snapshot_id"].value<std::string>(),
++                p["generation"].value<int>(), p["expected_yaw_raw"].value<int>(), p["expected_pitch_raw"].value<int>(),
++                p["axis"].value<std::string>(), p["delta_x10"].value<int>());
++        });
++    mcp_server.AddTool("self.robot.dance_stop", "Command a hold at measured positions; verify physical state.", std::vector<Property>{},
++        [](const PropertyList&) -> ReturnValue { LvglLockGuard lock; return dance_stop(); });
++
+     // System Prompt：
+     // You can control the robot's head. Use get_yaw and get_pitch to sense current position. Use set_yaw for horizontal
+     // movement and set_pitch for vertical movement. All angles are in degrees.
+--- a/main/hal/hal.cpp
++++ b/main/hal/hal.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: MIT
+  */
+ #include "hal.h"
++#include "dance_step.h"
+ #include <memory>
+ #include <mooncake_log.h>
+ #include <nvs_flash.h>
+@@ -179,6 +180,7 @@
+ void Hal::startXiaozhi()
+ {
+     mclog::tagInfo(_tag, "start xiaozhi");
++    { LvglLockGuard lock; dance_start_monitor(); }
+ 
+     auto& motion = GetStackChan().motion();
+     motion.setAutoAngleSyncEnabled(true);
+--- /dev/null
++++ b/main/hal/dance_step.h
+@@ -0,0 +1,7 @@
++#pragma once
++#include <string>
++// Every call must hold LvglLockGuard; the monitoring task uses the same lock.
++std::string dance_status();
++std::string dance_step(const std::string&, const std::string&, int, int, int, const std::string&, int);
++std::string dance_stop();
++void dance_start_monitor();
