@@ -98,6 +98,32 @@ if (_snap_to_target_on_rest && !_angle_anim.done()) {
 4. `dance_step` 舞步引擎的电流预算**无法离线证明**，必须现场验收。
 5. 未验证项：连续快速 `move_head` 时，补发逻辑能否严格保证每条指令都下发（需真机压测）。
 
+## 发布安全（2026-12-13 事故与流程）
+
+**事故**：首版公开候选镜像里能直接 `strings` 出
+
+```
+http://192.168.31.103:8768/xiaozhi/ota/<53 字符 bootstrap>/
+```
+
+来源是 `firmware/sdkconfig` 的 `CONFIG_OTA_URL`——编译期默认值会整串烧进二进制。该 bootstrap 可换出设备的
+websocket token，等于设备凭据 + 家庭内网地址一起公开。**镜像已撤下，`CONFIG_OTA_URL` 已置空，并加了发布自检。**
+
+发布流程（每次都要走完）：
+
+```bash
+grep -n '^CONFIG_OTA_URL' firmware/sdkconfig      # 必须是 CONFIG_OTA_URL=""
+idf.py build
+python3 scripts/verify_release_image.py firmware/build/stack-chan.bin   # 必须 PASS
+```
+
+`scripts/verify_release_image.py` 会把 `config.json` 里的 `bootstrap` / `token` / `public_host` 逐个拿到镜像里搜，
+再扫 RFC1918 地址与 `/xiaozhi/ota/<token>/` 形态；只要命中就 exit 1，拒绝发布。
+
+**仍未完成的**：凭据轮换有待设备侧配合。bootstrap 同时存在于设备 NVS 的 OTA URL 里，
+单方面改桥配置会让设备查 OTA 时 401（语音、家居不受影响，但无法再升级）。可行路径是桥同时接受新旧两个
+bootstrap 一段时间，等设备重新配网后再撤旧值——这一步需要设备主人在场。
+
 ## 绝不包含的改动
 
 - 未触碰唤醒词资源（MultiNet `xiao mian hua` 在 `generated_assets.bin`）
