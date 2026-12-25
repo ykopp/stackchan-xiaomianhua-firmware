@@ -1,7 +1,21 @@
 # StackChan 小棉花 —— 头部动作 / 跳舞固件（1.5.11 候选）
 
-> **本仓库只含代码与文档，设备当前没有刷入。**
-> 目标是先让多个模型交叉审核，确认无误后再由设备主人在合适时段刷机。
+> **状态（2026-12-26）**：T6 串口最小动作候选已由设备主人放行刷入 `ota_0` 并启动；实测武装链因**舵机总线上电 ~0.5 s 才应答**（与 500 ms lease 窗口冲突）尚未武装成功，头部零动作。
+> 下一步是时序设计决策（见 `reports/head-uart-adapter-20261226.md` §4），未改任何协议常量，等拍板后再动。
+
+## 最新（2026-12-26）：T6 已刷入 ota_0；武装链 UART1 启动适配 + 时序阻塞
+
+- 刷写：事务 `7f37d587a09229f8c9155bb97dc85413`（全片两遍）→ `ota_0`（T6 bin `5949b30b…` 3,813,120 B）+ 选择扇区 `0xd000` seq 19 → 回读一致。
+  注意：seq19 NEW 因 permit 4.4 s 过期走不到 20 s 的 OTA confirm → 下次启动被 bootloader 判 ABORTED 退 `ota_1`；选择扇区改 seq 21 state VALID(2) 后才稳定从 `ota_0` 启动。
+- 诊断：`head-commission step` 始终回 `skipped:not_armed`。根因一：原厂 `_scs_bus.begin(UART_NUM_1,1000000,6,7)` 在 12-20 改写后没了 → 总线 UART1 从未配置（无波特率/引脚/FIFO）。根因二：上电沿会在 UART1 留 BRK_DET 中断位 + 2 字节 RX 垃圾，`Executor::clean()` 判 dirty。
+  根因三（当前阻塞）：舵机从 VM_EN 拉高到能应答 ≈ **0.53 s**（raw 探测：30/108/188/268 ms 零字节，约 319 ms 后收到 21 字节 `ff ff 01 11`）；而 `activation.h` 的 `enable_timeout=500ms`、`heartbeat_deadline=500ms` 要求整个 finish < 500 ms → 210 ms 采样太早、延时 >500 ms 又过期。**未改任何常量。**
+- 修复补丁：`patches/t6b-uart-adapter.patch`（102 行 / 2 文件，相对 T6 候选 `head-commission-step-20261225.ce4d649a`）：
+  `s3_port.hpp` 增 `configure_servo_bus_uart()`（LL 级 UART1 配置：1 Mbps 8N1、TX GPIO6 / RX GPIO7、无驱动无中断 DMA）+ `flush_servo_bus_uart()`（清 raw 中断 + 复位 FIFO）；
+  `hal_servo.cpp` 在 `servo_init()` 调一次配置、`head_enable_boot()` 暖机 210 ms 后调一次 flush。
+- 构建：clean bin `92e120a5e153b9aa0f0da2e59697884d94a31f7e971a3ea9c94d64ea764cded9`（0x3a3200）/ ELF `3f02f08a6e93854c97452d07cc2a8d388f4b008c40b49012c1ff8c4c1a43e8fe`，已写入 `ota_0` 运行（无 printf）。
+- 现场状态：选择记录 seq 21 VALID；`ota_1`=805d6713（回滚目标）；NVS `head_enable` 校准记录完好；全程头部零动作。
+- 待拍板（§4）：A 用 `lease.heartbeat()` 续期后等到 ~600–700 ms 采样；B 调大 `enable_timeout`/`heartbeat_deadline`；C 先查硬件为何 0.5 s。
+- 详情：`reports/head-uart-adapter-20261226.md`。
 
 ## 最新（2026-12-25）：T6 串口一次性最小动作（C 阶段触发候选，未刷）
 

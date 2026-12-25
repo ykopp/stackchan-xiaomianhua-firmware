@@ -1,0 +1,102 @@
+--- head-commission-step-20261225.ce4d649a/fw/main/hal/s3_port.hpp	2026-12-25 23:40:41
++++ head-commission-uartfix-20261225.ce4d649b/fw/main/hal/s3_port.hpp	2026-12-26 01:11:16
+@@ -3,12 +3,64 @@
+ #include "freertos/FreeRTOS.h"
+ #include "freertos/task.h"
+ #include "driver/uart.h"
++#include "driver/gpio.h"
++#include "esp_private/gpio.h"
++#include "esp_rom_gpio.h"
++#include "soc/uart_periph.h"
++#include "esp_private/periph_ctrl.h"
++#include "esp_private/uart_share_hw_ctrl.h"
+ #include "hal/uart_ll.h"
+ #include "esp_timer.h"
+ #if !CONFIG_IDF_TARGET_ESP32S3
+ #error S3 only
+ #endif
+ namespace scs_owner {
++// Startup adapter (T2c): the one place UART1 is configured for the SCS servo bus.
++// Mirrors uart_param_config(UART_SCLK_DEFAULT, 8N1, no flow control) plus
++// uart_set_pin(TX=6, RX=7) at LL level, WITHOUT installing the IDF driver or
++// any interrupt/DMA, so S3::clean() (no driver, int_ena == 0) holds afterwards.
++// Same bus parameters as the stock firmware's _scs_bus.begin(UART_NUM_1, 1000000, 6, 7).
++inline bool configure_servo_bus_uart(uint32_t baud = 1000000, int tx_pin = 6, int rx_pin = 7)
++{
++    if (uart_is_driver_installed(UART_NUM_1)) return false;
++    uart_dev_t* hw = UART_LL_GET_HW(UART_NUM_1);
++    HP_UART_BUS_CLK_ATOMIC() { uart_ll_enable_bus_clock(UART_NUM_1, true); }
++    HP_UART_BUS_CLK_ATOMIC() { uart_ll_reset_register(UART_NUM_1); }
++    uart_ll_set_sclk(hw, (soc_module_clk_t)UART_SCLK_DEFAULT);
++    HP_UART_SRC_CLK_ATOMIC() { uart_ll_sclk_enable(hw); }
++    uint32_t sclk_freq = 0;
++    if (uart_get_sclk_freq(UART_SCLK_DEFAULT, &sclk_freq) != ESP_OK || sclk_freq == 0) return false;
++    if (!uart_ll_set_baudrate(hw, baud, sclk_freq)) return false;
++    uart_ll_set_mode_normal(hw);
++    uart_ll_set_parity(hw, UART_PARITY_DISABLE);
++    uart_ll_set_data_bit_num(hw, UART_DATA_8_BITS);
++    uart_ll_set_stop_bits(hw, UART_STOP_BITS_1);
++    uart_ll_set_tx_idle_num(hw, 0);
++    uart_ll_set_hw_flow_ctrl(hw, UART_HW_FLOWCTRL_DISABLE, 100);
++    uart_ll_rxfifo_rst(hw);
++    uart_ll_txfifo_rst(hw);
++    // GPIO matrix routing: TX out on GPIO6, RX in on GPIO7 (as the stock board code).
++    gpio_func_sel((gpio_num_t)tx_pin, PIN_FUNC_GPIO);
++    esp_rom_gpio_connect_out_signal(tx_pin, UART_PERIPH_SIGNAL(UART_NUM_1, SOC_UART_TX_PIN_IDX), 0, 0);
++    gpio_func_sel((gpio_num_t)rx_pin, PIN_FUNC_GPIO);
++    gpio_input_enable((gpio_num_t)rx_pin);
++    esp_rom_gpio_connect_in_signal(rx_pin, UART_PERIPH_SIGNAL(UART_NUM_1, SOC_UART_RX_PIN_IDX), 0);
++    hw->int_ena.val = 0;
++    return true;
++}
++
++// Drop pre-frame wire noise on the servo bus UART. Only legal while the caller is the
++// single wire owner and no request has been sent (no reply can be in flight): clears
++// the latched raw interrupt bits (a BRK/FRAME/OVF may have been sampled while the
++// servo rail was still coming up) and resets both FIFOs.
++inline void flush_servo_bus_uart()
++{
++    uart_dev_t* hw = UART_LL_GET_HW(UART_NUM_1);
++    uart_ll_rxfifo_rst(hw);
++    uart_ll_txfifo_rst(hw);
++    uart_ll_clr_intsts_mask(hw, 0xFFFFFFFFu);
++}
++
+ // Offline compile probe. No peripheral initialization or task creation.
+ // Requires exclusive configured UART1, no driver, DMA, IRQ or other writers.
+ struct S3 {
+--- head-commission-step-20261225.ce4d649a/fw/main/hal/hal_servo.cpp	2026-12-25 23:40:41
++++ head-commission-uartfix-20261225.ce4d649b/fw/main/hal/hal_servo.cpp	2026-12-26 01:11:20
+@@ -128,7 +128,19 @@
+ {
+     mclog::tagInfo("HAL-Servo", "init");
+ 
+-    // No driver installation, UART configuration or task creation on boot.
++#if HE_HEAD_ENABLE_BOOT
++    // T2c startup adapter: configure the servo bus UART1 once (TX6/RX7, 1 Mbps, 8N1,
++    // no driver, no IRQ). The stock firmware did this with _scs_bus.begin(); the
++    // host-owned bus below talks to UART1 registers directly and needs it done here.
++    static bool servo_uart_tried = false;
++    if (!servo_uart_tried) {
++        servo_uart_tried = true;
++        scs_owner::configure_servo_bus_uart();
++    }
++#endif
++
++    // UART1 is configured once above through the LL adapter (no driver, no task);
++    // the servo bus executor itself still creates nothing on boot.
+     ServoConfig_t yaw_servo_config;
+     yaw_servo_config.id                     = 1;
+     yaw_servo_config.defaultZeroPos         = 460;
+@@ -694,6 +706,11 @@
+     if (head_enable::begin(lease, permit, src, now, &pending) != head_enable::Step::warmup_pending)
+         return abandon();  // nothing enabled yet
+     vTaskDelay(pdMS_TO_TICKS(210));
++    // Startup adapter (T2c): the servo rail just came up, and UART1 may have latched a
++    // break/frame error or junk in its RX FIFO during that edge. We own the wire here
++    // (wire.task) and no frame was ever sent, so drop that pre-frame noise once before
++    // the first sample; Executor::clean() then holds for the arming reads and the worker.
++    scs_owner::flush_servo_bus_uart();
+     const auto st = head_enable::finish(lease, permit, src, pending,
+                                         static_cast<std::uint64_t>(esp_timer_get_time() / 1000));
+     if (st != head_enable::Step::armed) {
