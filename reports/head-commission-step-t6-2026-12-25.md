@@ -23,6 +23,6 @@ workdir `/tmp/xmh-step-20261225` = base `head-voice-safe-first-boot-20261216…/
 ## 未做 / 待办
 
 - **未刷机**；等外部审核 `commission-step.patch` + 用户说刷。
-- `tools/stackchan_head_install.py` 的候选常量钉的是 12-20 bin（`805d6713…` 3,811,568 B），新镜像要另钉新 sha/尺寸，还没改。
+- ~~`tools/stackchan_head_install.py` 候选常量没改~~ → **已改（12-25 晚）**：候选=`5949b30b…` 3,813,120 B / elf `b6b7c984…`；基线改为设备现状（live_slot=`ota_1`、live app `805d6713…`、live elf `5d824ad8…`、快照 `device-state-postboot-20261225.bin` sha `cebc922f…`，由 12-21 journal flash-before + 12-20 镜像 + seq18 VALID 还原）；release 目录 `local-only/head-commission-step-release-20261225/`。`check` 输出 target=ota_0 / ota_offset=0xd000 / ota_seq=19 / app_offset=0x20000；`tests/test_stackchan_head_install.py` 19 项 OK。**写入 ota_0 会覆盖旧 1.5.10 基线**；本包安装后的 rollback 目标是回到 ota_1 的 805d6713。
 - 主机触发脚本已备：`local-only/head-commission-step-build-20261225/trigger_step.py`（打开串口复位→看到 `HAL-Servo` 后每 150 ms 发 step，收响应后再录 `step-final`），未运行。
 - 审核关注点：cJSON 解析空指针、栈 8192、`sUsed` 单次语义、`commission_step` 阻塞最长约 3.2 s 期间窗口到期行为（permit 4.4 s 到期会 fault→vm_stop，`step-final` 可能打 `owner=fault`）。
