@@ -1,0 +1,30 @@
+{
+  "name": "head-commission-step-build-20261225",
+  "date": "2026-12-25",
+  "purpose": "T6: one minimal operator step on the T5 serial entry, inside the 4.4 s arming window (stage C trigger). NOT FLASHED.",
+  "base": "local-only/head-voice-safe-first-boot-20261216.M0aEnaQH/fw",
+  "candidate": "local-only/head-commission-step-20261225.ce4d649a (17 files in fw/main/hal; patch commission-step.patch 146 lines)",
+  "overlay_macro": "HE_HEAD_ENABLE_BOOT 0->1 in head_commissioning.h of the build workdir only (same as the 12-20 release image)",
+  "build_script": "local-only/head-voice-safe-first-boot-20261216.M0aEnaQH/build.sh",
+  "workdir": "/tmp/xmh-step-20261225 (ephemeral; rebuild = cp base fw + rsync candidate fw/main/hal + touch + sed macro 0->1 + build.sh)",
+  "idf": "ESP-IDF v5.5.4 (xtensa-esp-elf esp-14.2.0_20260121)",
+  "not_flashed": true,
+  "bin": {"size": 3813120, "size_hex": "0x3a2f00", "sha256": "5949b30b885b05ecf642f70522405ddd803bb195e8d957607cdd52d3eff6b960"},
+  "elf": {"size": 72070144, "sha256": "b6b7c9843d3655d4da11cf85c7f4faa85651bac3284c20640b3962fa4c310a91"},
+  "app_partition_free": "0x14d100 (26%)",
+  "previous_image": {"name": "head-rail-evidence-release-20261220", "bin_sha256": "805d6713b56ea89e4e146a0ec98408a0305da71caecd4f06c173767e0b344084", "elf_sha256": "5d824ad87bc35016454e5fe2144cd7add8e9a515a63a80ffdade61804cda79b1"},
+  "symbols_check": {
+    "nm_head_enable_boot_and_commissioning_and_vmstop_count": 17,
+    "head_commissioning_serial_start": "present (T _Z31head_commissioning_serial_startv)",
+    "head_commission_serial_task": "present (t _ZN12_GLOBAL__N_127head_commission_serial_taskEPv)",
+    "dance_step": "present",
+    "strings": ["head-commission step", "head-commission sign", "head-commission revoke"]
+  },
+  "tests": {
+    "test.py": "rc=0 (native.log)",
+    "power_test.py": "rc=0 (power.log)",
+    "compile_target.py": "rc=0, 4 TU S3 compile (target.log)",
+    "freeze.py": "17 files forward/backward match vs head-rail-evidence-20261220.9a7f1706; SHA256SUMS 4c72e4c9d91f057609ebf5af25404be1ba113f943f627c694989f1f2e39f9c07"
+  },
+  "pending": "external review + explicit flash approval; serial trigger script trigger_step.py prepared but not run"
+}

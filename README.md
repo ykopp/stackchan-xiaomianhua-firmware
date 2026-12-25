@@ -3,6 +3,16 @@
 > **本仓库只含代码与文档，设备当前没有刷入。**
 > 目标是先让多个模型交叉审核，确认无误后再由设备主人在合适时段刷机。
 
+## 最新（2026-12-25）：T6 串口一次性最小动作（C 阶段触发候选，未刷）
+
+- `patches/t6-serial-commission-step.patch`（146 行 / 2 文件，基于 12-20 本地候选 `head-rail-evidence-20261220.9a7f1706`）：
+  在 T5 串口入口（`head_commissioning_serial.cpp`，仅 `HE_HEAD_ENABLE_BOOT=1` 镜像）新增 `head-commission step`
+  一次性命令——`dance_status()` → `dance_step("yaw", +7)`（2 raw ≈0.625°，`begin_move` 要求 ≥2 raw），
+  与 `sign`/`revoke` 同规则（开机 60 s 内、每次开机一条），全部走原有 `submit()/owner_step()` 校验。
+- 完整改动后文件：`docs/t6-commission-step/head_commissioning_serial.cpp`；背景与实测时序：`reports/head-commission-step-t6-2026-12-25.md`；
+  构建清单：`docs/t6-commission-step/manifest.json`；镜像见 Release `v1.5.11-t6-commission-step`（未刷，已过 `scripts/verify_release_image.py`）。
+- 为什么走串口：武装窗口 = 开机 2.6→7.0 s，Wi-Fi 拿到 IP 已 6.85 s、回到 idle 7.16 s，网络路径进不了 4.4 s 窗口。
+
 ## 这是什么
 
 M5Stack StackChan（CoreS3）家庭语音机器人「小棉花」的固件候选版本 **1.5.11**。
